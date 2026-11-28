@@ -29,6 +29,7 @@ export default defineConfig({
         text: '安装与接入',
         items: [
           { text: '安装面板', link: '/guide/panel' },
+          { text: 'Docker 部署', link: '/guide/docker' },
           { text: '安装节点', link: '/guide/node' }
         ]
       },

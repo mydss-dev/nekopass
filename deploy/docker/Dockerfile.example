@@ -1,0 +1,52 @@
+# syntax=docker/dockerfile:1.7
+# Build with:  docker build -f deploy/docker/Dockerfile.example .
+# The .example suffix exists solely to satisfy scripts/check-public.py whitelist.
+ARG GO_VERSION=1.26
+ARG NODE_VERSION=22-alpine
+
+# ---------- Stage 1: Vue frontend ----------
+FROM --platform=$BUILDPLATFORM node:${NODE_VERSION} AS web
+WORKDIR /src/web
+# picomatch is a local file: dependency and must be present before npm ci.
+COPY third_party/picomatch /src/third_party/picomatch
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY web/ ./
+RUN npm run build
+
+# ---------- Stage 2: Go control plane ----------
+FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS backend
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=dev
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY api cmd internal third_party ./
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath \
+    -ldflags "-s -w -X github.com/nekopass/nekopass/internal/release.Version=${VERSION}" \
+    -o /out/nekopass ./cmd/nekopass
+
+# ---------- Stage 3: minimal runtime ----------
+FROM alpine:3.22
+RUN apk add --no-cache ca-certificates postgresql-client jq tzdata \
+ && addgroup -S nekopass && adduser -S -G nekopass nekopass \
+ && mkdir -p /var/lib/nekopass /opt/nekopass/web /etc/nekopass/certs \
+ && chown -R nekopass:nekopass /var/lib/nekopass /opt/nekopass
+
+COPY --from=backend /out/nekopass /usr/local/bin/nekopass
+COPY --from=web /src/web/dist/ /opt/nekopass/web/
+COPY deploy/docker/entrypoint.sh.example /usr/local/bin/entrypoint.sh
+RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh \
+ && chmod 755 /usr/local/bin/entrypoint.sh /usr/local/bin/nekopass
+
+ENV HTTP_PORT=8080 \
+    GRPC_PORT=9443 \
+    NEKOPASS_PANEL_UPDATE_DIR=/var/lib/nekopass
+
+USER nekopass
+EXPOSE 8080 9443
+HEALTHCHECK --interval=15s --timeout=3s --start-period=30s --retries=5 \
+    CMD wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

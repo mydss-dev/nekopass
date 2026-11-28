@@ -1,6 +1,8 @@
 * text=auto
 *.sh text eol=lf
 .githooks/* text eol=lf
+deploy/docker/* text eol=lf
+.github/workflows/docker.yml text eol=lf
 .local/ export-ignore
 .tools/ export-ignore
 dist/ export-ignore

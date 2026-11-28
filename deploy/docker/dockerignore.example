@@ -1,0 +1,25 @@
+# Copy to .dockerignore at the repository root before a local build, or let
+# .github/workflows/docker.yml do it automatically.
+.git
+.github
+.local
+.tools
+dist
+node_modules
+web/node_modules
+web/dist
+docs/node_modules
+docs/.vitepress/dist
+docs/.vitepress/cache
+docs/.vitepress/temp
+**/__pycache__
+*.env
+*.env.*
+*.key
+*.pem
+*.crt
+*.log
+*.db
+*.tar.gz
+*.zip
+.DS_Store

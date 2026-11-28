@@ -1,0 +1,72 @@
+name: nekopass
+
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: nekopass-db
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nekopass}
+      POSTGRES_USER: ${POSTGRES_USER:-nekopass}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 deploy/docker/.env 设置 POSTGRES_PASSWORD}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-nekopass} -d $${POSTGRES_DB:-nekopass}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    networks:
+      - nekopass
+
+  control:
+    image: ghcr.io/mydss-dev/nekopass:${IMAGE_TAG:-latest}
+    build:
+      context: ../..
+      dockerfile: docker/Dockerfile.example
+      args:
+        VERSION: ${IMAGE_TAG:-latest}
+    container_name: nekopass-control
+    restart: unless-stopped
+    env_file: .env
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${HTTP_PORT:-8080}:8080"
+      - "${GRPC_PORT:-9443}:9443"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      HTTP_PORT: ${HTTP_PORT:-8080}
+      GRPC_PORT: ${GRPC_PORT:-9443}
+      GRPC_BIND: ${GRPC_BIND:-0.0.0.0}
+      POSTGRES_HOST: db
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-nekopass}
+      POSTGRES_USER: ${POSTGRES_USER:-nekopass}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 deploy/docker/.env 设置 POSTGRES_PASSWORD}
+      NEKOPASS_PANEL_UPDATE_DIR: /var/lib/nekopass
+      GRPC_TLS_CERT: ${GRPC_TLS_CERT:-}
+      GRPC_TLS_KEY: ${GRPC_TLS_KEY:-}
+    volumes:
+      - panel-data:/var/lib/nekopass
+      - ./certs:/etc/nekopass/certs:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 30s
+    networks:
+      - nekopass
+
+volumes:
+  db-data:
+  panel-data:
+
+networks:
+  nekopass:
+    driver: bridge
