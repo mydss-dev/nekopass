@@ -21,6 +21,8 @@ ARG TARGETARCH=amd64
 ARG VERSION=dev
 WORKDIR /src
 COPY go.mod go.sum ./
+# go.mod replaces quic-go with a local module; its go.mod must exist before download.
+COPY third_party/quic-go/go.mod third_party/quic-go/go.sum ./third_party/quic-go/
 RUN go mod download
 COPY api cmd internal third_party ./
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
