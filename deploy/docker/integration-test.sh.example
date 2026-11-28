@@ -84,6 +84,17 @@ wait_health() {
     return 1
 }
 
+wait_compose_healthy() {
+    local i status
+    for i in $(seq 1 120); do
+        status=$(docker inspect --format '{{.State.Health.Status}}' nekopass-control 2>/dev/null || echo starting)
+        if [ "$status" = "healthy" ]; then return 0; fi
+        sleep 2
+    done
+    printf '[test] compose healthcheck never became healthy\n' >&2
+    return 1
+}
+
 login() {
     local port=$1 code
     code=$(curl -sS -o "$TMP/login.json" -w '%{http_code}' -c "$TMP/cookies.txt" \
@@ -121,9 +132,16 @@ wait_online() {
 
 printf '[test] first boot, health and admin login on non-default ports\n'
 wait_health "$HTTP_PORT"
-compose ps | grep -q "$HTTP_PORT->8080/tcp"
-compose ps | grep -q "$GRPC_PORT->9443/tcp"
-[ "$(docker inspect --format '{{.State.Health.Status}}' nekopass-control)" = "healthy" ]
+wait_compose_healthy
+PS_OUT=$(compose ps)
+case "$PS_OUT" in
+    *"$HTTP_PORT->8080/tcp"*) ;;
+    *) printf '%s\n' "$PS_OUT" >&2; printf '[test] missing %s->8080 mapping\n' "$HTTP_PORT" >&2; exit 1 ;;
+esac
+case "$PS_OUT" in
+    *"$GRPC_PORT->9443/tcp"*) ;;
+    *) printf '%s\n' "$PS_OUT" >&2; printf '[test] missing %s->9443 mapping\n' "$GRPC_PORT" >&2; exit 1 ;;
+esac
 login "$HTTP_PORT"
 [ "$(sql "SELECT config->>'agent_port' FROM site_settings WHERE id=1")" = "$GRPC_PORT" ]
 DIRECT_ID=$(create_node "$DIRECT_TOKEN" direct-node)
@@ -152,6 +170,7 @@ TRUSTED_PROXIES=172.28.0.10/32
 EOF
 compose --profile proxy up -d
 wait_health "$HTTP_PORT"
+wait_compose_healthy
 wait_health "$PROXY_HTTP_PORT"
 login "$PROXY_HTTP_PORT"
 PROXY_ID=$(create_node "$PROXY_TOKEN" proxy-node)
@@ -165,6 +184,7 @@ wait_online "$PROXY_ID"
 printf '[test] force-recreate control, data must survive\n'
 compose up -d --force-recreate --no-deps control
 wait_health "$HTTP_PORT"
+wait_compose_healthy
 login "$HTTP_PORT"
 [ "$(sql 'SELECT count(*) FROM nodes')" = "2" ]
 [ "$(sql "SELECT config->>'site_name' FROM site_settings WHERE id=1")" = "IntegrationTest" ]
@@ -173,6 +193,7 @@ printf '[test] down/up (volumes retained), data must survive\n'
 compose down
 compose up -d
 wait_health "$HTTP_PORT"
+wait_compose_healthy
 login "$HTTP_PORT"
 [ "$(sql 'SELECT count(*) FROM nodes')" = "2" ]
 [ "$(sql 'SELECT count(*) FROM users WHERE is_admin')" = "1" ]
