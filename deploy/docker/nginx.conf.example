@@ -1,0 +1,68 @@
+# Optional reverse proxy for Docker Compose. Mounted at
+# /etc/nginx/conf.d/default.conf when the `proxy` profile is enabled.
+#
+# Both upstreams use Compose service DNS on the standard bridge network:
+#   panel HTTP  -> http://control:8080
+#   node  gRPC  -> grpc://control:9443
+# No host networking and no 127.0.0.1 are involved. Keep GRPC_BIND=0.0.0.0
+# (the compose default) so the proxy container can reach the gRPC listener.
+#
+# Put agent.crt / agent.key in deploy/docker/certs/ before enabling TLS.
+# Set TRUSTED_PROXIES=172.28.0.10/32 in deploy/docker/.env so the panel
+# honours X-Forwarded-Proto from this container.
+
+server {
+    listen 80;
+    server_name _;
+
+    location / {
+        proxy_pass http://control:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}
+
+# Node endpoint: Nginx terminates TLS, control keeps its h2c backend.
+# Publish this with PROXY_GRPC_PORT (default 443) and set
+# AGENT_HOST=<public host>, AGENT_PORT=<PROXY_GRPC_PORT>, AGENT_TRANSPORT=tls.
+server {
+    listen 443 ssl http2;
+    server_name _;
+
+    ssl_certificate     /etc/nginx/certs/agent.crt;
+    ssl_certificate_key /etc/nginx/certs/agent.key;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    location / {
+        grpc_pass grpc://control:9443;
+        grpc_read_timeout 3600s;
+        grpc_send_timeout 3600s;
+    }
+}
+
+# If the control container itself owns the certificate (GRPC_TLS_CERT /
+# GRPC_TLS_KEY set), terminate nothing here and proxy encrypted gRPC instead:
+#   grpc_pass grpcs://control:9443;
+#   grpc_ssl_verify off;   # only when the control uses a self-signed certificate
+# In that mode Nginx still needs a TLS certificate for its own 443 listener.
+
+# To serve the panel over HTTPS as well, replace the port-80 server with:
+# server {
+#     listen 443 ssl http2;
+#     server_name panel.example.com;
+#     ssl_certificate     /etc/nginx/certs/panel.crt;
+#     ssl_certificate_key /etc/nginx/certs/panel.key;
+#     location / {
+#         proxy_pass http://control:8080;
+#         proxy_http_version 1.1;
+#         proxy_set_header Host $http_host;
+#         proxy_set_header X-Forwarded-Proto https;
+#         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+#     }
+# }
+# Use a second public IP or a second proxy container if both panel HTTPS and
+# node gRPC TLS must listen on 443 with different certificates.

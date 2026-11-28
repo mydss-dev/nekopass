@@ -5,8 +5,15 @@ set -eu
 
 BIN=/usr/local/bin/nekopass
 UPDATE_DIR=${NEKOPASS_PANEL_UPDATE_DIR:-/var/lib/nekopass}
+
+# Internal listeners are fixed by the image. HOST_* only describe the published
+# ports and are used to advertise the correct URLs on first initialization.
 HTTP_PORT=${HTTP_PORT:-8080}
 GRPC_PORT=${GRPC_PORT:-9443}
+HOST_HTTP_PORT=${HOST_HTTP_PORT:-8080}
+HOST_GRPC_PORT=${HOST_GRPC_PORT:-$GRPC_PORT}
+GRPC_BIND=${GRPC_BIND:-0.0.0.0}
+
 DB_HOST=${POSTGRES_HOST:-db}
 DB_PORT=${POSTGRES_PORT:-5432}
 DB_NAME=${POSTGRES_DB:-nekopass}
@@ -16,14 +23,16 @@ DB_SSLMODE=${POSTGRES_SSLMODE:-disable}
 ADMIN_USER=${ADMIN_USERNAME:-admin}
 
 SITE_NAME=${SITE_NAME:-Nekopass}
-PANEL_URL=${PANEL_URL:-http://localhost:${HTTP_PORT}}
+PANEL_URL=${PANEL_URL:-http://localhost:${HOST_HTTP_PORT}}
 AGENT_HOST=${AGENT_HOST:-localhost}
-AGENT_PORT=${AGENT_PORT:-${GRPC_PORT}}
+AGENT_PORT=${AGENT_PORT:-$HOST_GRPC_PORT}
 AGENT_TRANSPORT=${AGENT_TRANSPORT:-plain}
 INSTALLER_URL=${INSTALLER_URL:-https://github.com/hajidishu/nekopass/releases/latest/download/install-agent.sh}
 RELEASE_BASE_URL=${RELEASE_BASE_URL:-https://github.com/hajidishu/nekopass/releases/download}
 AGENT_VERSION=${AGENT_VERSION:-latest}
 INSTALL_TOKEN_MINUTES=${INSTALL_TOKEN_MINUTES:-30}
+TLS_CERT=${GRPC_TLS_CERT:-}
+TLS_KEY=${GRPC_TLS_KEY:-}
 
 log() { printf '[nekopass-init] %s\n' "$*"; }
 die() { log "ERROR: $*"; exit 1; }
@@ -34,11 +43,38 @@ urlencode() {
 
 if [ -n "${DATABASE_URL:-}" ]; then
     DSN=$DATABASE_URL
+    log '使用 DATABASE_URL 连接数据库'
 else
-    [ -n "$DB_PASSWORD" ] || die 'POSTGRES_PASSWORD 未设置，请在 deploy/docker/.env 中配置'
+    [ -n "$DB_PASSWORD" ] || die 'POSTGRES_PASSWORD 未设置，请在 deploy/docker/.env 配置至少 16 字符的强密码'
+    [ "${#DB_PASSWORD}" -ge 16 ] || die 'POSTGRES_PASSWORD 太短，请使用至少 16 字符的强密码'
+    case "$DB_PASSWORD" in
+        change-me|changeme|password|postgres|nekopass|admin|123456*|qwerty*|abcdef*)
+            die 'POSTGRES_PASSWORD 是弱密码或示例值，请更换为至少 16 字符的强密码' ;;
+    esac
     DSN="postgres://$(urlencode "$DB_USER"):$(urlencode "$DB_PASSWORD")@${DB_HOST}:${DB_PORT}/$(urlencode "$DB_NAME")?sslmode=${DB_SSLMODE}"
 fi
 export NEKOPASS_DATABASE_URL="$DSN"
+
+# Certificate pair must be complete and consistent. A half-configured pair
+# would silently fall back to h2c and break nodes using https:// endpoints.
+if [ -n "$TLS_CERT" ] || [ -n "$TLS_KEY" ]; then
+    [ -n "$TLS_CERT" ] && [ -n "$TLS_KEY" ] || die 'GRPC_TLS_CERT 与 GRPC_TLS_KEY 必须同时配置'
+    [ -s "$TLS_CERT" ] || die "TLS 证书不存在或为空: $TLS_CERT"
+    [ -s "$TLS_KEY" ] || die "TLS 私钥不存在或为空: $TLS_KEY"
+    [ -r "$TLS_CERT" ] || die "TLS 证书不可读: $TLS_CERT"
+    [ -r "$TLS_KEY" ] || die "TLS 私钥不可读: $TLS_KEY"
+    cert_pub=$(openssl x509 -in "$TLS_CERT" -noout -pubkey | openssl sha256) \
+        || die "TLS 证书格式无效: $TLS_CERT"
+    key_pub=$(openssl pkey -in "$TLS_KEY" -pubout | openssl sha256) \
+        || die "TLS 私钥格式无效: $TLS_KEY"
+    [ "$cert_pub" = "$key_pub" ] || die 'TLS 证书与私钥不匹配'
+    [ "$AGENT_TRANSPORT" = "tls" ] || die '配置 TLS 证书时 AGENT_TRANSPORT 必须为 tls'
+    export NEKOPASS_GRPC_TLS_CERT="$TLS_CERT"
+    export NEKOPASS_GRPC_TLS_KEY="$TLS_KEY"
+    log 'gRPC 原生 TLS 已启用'
+else
+    log 'gRPC 后端使用 h2c 明文（可由同一 Docker 网络中的 Nginx 终止 TLS）'
+fi
 
 psql_query() { psql "$DSN" -XAtq -v ON_ERROR_STOP=1 -c "$1"; }
 psql_exec()  { psql "$DSN" -XAtq -v ON_ERROR_STOP=1 -c "$1" >/dev/null; }
@@ -98,20 +134,12 @@ fi
 # systemd-based self-update is unavailable in containers; upgrades are image-based.
 rm -f "$UPDATE_DIR/panel-update-ready"
 
-if [ -n "${GRPC_TLS_CERT:-}" ] && [ -n "${GRPC_TLS_KEY:-}" ]; then
-    [ -r "$GRPC_TLS_CERT" ] || die "TLS 证书不可读: $GRPC_TLS_CERT"
-    [ -r "$GRPC_TLS_KEY" ] || die "TLS 私钥不可读: $GRPC_TLS_KEY"
-    export NEKOPASS_GRPC_TLS_CERT="$GRPC_TLS_CERT"
-    export NEKOPASS_GRPC_TLS_KEY="$GRPC_TLS_KEY"
-    log 'gRPC 原生 TLS 已启用'
-fi
-
 if [ -n "${TRUSTED_PROXIES:-}" ]; then
     export NEKOPASS_TRUSTED_PROXIES="$TRUSTED_PROXIES"
 fi
 
-log "启动主控: HTTP :${HTTP_PORT}, gRPC :${GRPC_PORT}"
+log "启动主控: HTTP :${HTTP_PORT}, gRPC ${GRPC_BIND}:${GRPC_PORT}（对外端口 ${HOST_HTTP_PORT}/${HOST_GRPC_PORT}）"
 exec "$BIN" -mode serve \
     -http ":${HTTP_PORT}" \
-    -grpc "${GRPC_BIND:-0.0.0.0}:${GRPC_PORT}" \
+    -grpc "${GRPC_BIND}:${GRPC_PORT}" \
     -web /opt/nekopass/web

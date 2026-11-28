@@ -61,3 +61,18 @@ jobs:
           build-args: VERSION=${{ github.ref_name }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  compose-test:
+    name: Compose integration test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare dockerignore
+        run: cp deploy/docker/dockerignore.example .dockerignore
+
+      - name: Run real Compose integration test
+        env:
+          NEKOPASS_INTEGRATION_TEST: "1"
+        run: bash deploy/docker/integration-test.sh.example

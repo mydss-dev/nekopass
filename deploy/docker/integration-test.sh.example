@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# Real Docker Compose integration test. Run from anywhere with:
+#   NEKOPASS_INTEGRATION_TEST=1 bash deploy/docker/integration-test.sh.example
+# Uses throwaway ports, generated credentials and down -v on exit.
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+DOCKER_DIR="$ROOT/deploy/docker"
+ENV_FILE="$DOCKER_DIR/.env"
+CERT_DIR="$DOCKER_DIR/certs"
+HTTP_PORT=${TEST_HTTP_PORT:-18080}
+GRPC_PORT=${TEST_GRPC_PORT:-19443}
+PROXY_HTTP_PORT=${TEST_PROXY_HTTP_PORT:-18081}
+PROXY_GRPC_PORT=${TEST_PROXY_GRPC_PORT:-19444}
+ADMIN_PASSWORD=${TEST_ADMIN_PASSWORD:-$(openssl rand -hex 16)}
+DB_PASSWORD=$(openssl rand -hex 24)
+DIRECT_TOKEN="direct-node-$(openssl rand -hex 8)"
+PROXY_TOKEN="proxy-node-$(openssl rand -hex 8)"
+TMP=$(mktemp -d)
+AGENT_PIDS=""
+
+compose() { docker compose -f docker-compose.yaml.example "$@"; }
+
+cleanup() {
+    status=$?
+    [ -z "$AGENT_PIDS" ] || kill $AGENT_PIDS 2>/dev/null || true
+    (cd "$DOCKER_DIR" && compose down -v --remove-orphans >/dev/null 2>&1) || true
+    rm -f "$ENV_FILE"
+    if [ "${CREATED_CERTS:-0}" = "1" ]; then
+        rm -f "$CERT_DIR/agent.crt" "$CERT_DIR/agent.key"
+    fi
+    rm -rf "$TMP"
+    exit "$status"
+}
+trap cleanup EXIT INT TERM
+
+if [ -e "$ENV_FILE" ] && [ "${NEKOPASS_INTEGRATION_TEST:-0}" != "1" ]; then
+    printf 'refusing to overwrite existing %s\n' "$ENV_FILE" >&2
+    exit 1
+fi
+if [ -e "$CERT_DIR/agent.crt" ] || [ -e "$CERT_DIR/agent.key" ]; then
+    printf 'refusing to overwrite existing certificates in %s\n' "$CERT_DIR" >&2
+    exit 1
+fi
+
+printf '[test] writing temporary .env\n'
+cat > "$ENV_FILE" <<EOF
+IMAGE_TAG=ci
+HTTP_PORT=$HTTP_PORT
+GRPC_PORT=$GRPC_PORT
+PROXY_HTTP_PORT=$PROXY_HTTP_PORT
+PROXY_GRPC_PORT=$PROXY_GRPC_PORT
+POSTGRES_DB=nekopass
+POSTGRES_USER=nekopass
+POSTGRES_PASSWORD=$DB_PASSWORD
+ADMIN_USERNAME=admin
+ADMIN_PASSWORD=$ADMIN_PASSWORD
+SITE_NAME=IntegrationTest
+PANEL_URL=http://127.0.0.1:$HTTP_PORT
+AGENT_HOST=127.0.0.1
+AGENT_PORT=$GRPC_PORT
+AGENT_TRANSPORT=plain
+TRUSTED_PROXIES=
+TZ=Asia/Shanghai
+EOF
+mkdir -p "$CERT_DIR"
+
+cd "$DOCKER_DIR"
+
+printf '[test] build and start compose stack\n'
+compose build control
+compose up -d
+
+wait_health() {
+    local port=$1 i
+    for i in $(seq 1 120); do
+        if curl -fsS --max-time 3 "http://127.0.0.1:$port/healthz" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 2
+    done
+    compose logs --tail=80 control || true
+    printf '[test] healthcheck on port %s timed out\n' "$port" >&2
+    return 1
+}
+
+login() {
+    local port=$1 code
+    code=$(curl -sS -o "$TMP/login.json" -w '%{http_code}' -c "$TMP/cookies.txt" \
+        -H 'Content-Type: application/json' \
+        -d "{\"username\":\"admin\",\"password\":\"$ADMIN_PASSWORD\"}" \
+        "http://127.0.0.1:$port/api/v1/login")
+    if [ "$code" != "200" ]; then
+        cat "$TMP/login.json" >&2
+        printf '[test] login failed with HTTP %s\n' "$code" >&2
+        return 1
+    fi
+    python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["is_admin"] is True' "$TMP/login.json"
+}
+
+create_node() {
+    local token=$1 name=$2
+    curl -fsS -b "$TMP/cookies.txt" -H 'Content-Type: application/json' \
+        -d "{\"name\":\"$name\",\"token\":\"$token\",\"enabled\":true}" \
+        "http://127.0.0.1:$HTTP_PORT/api/v1/admin/nodes" \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])'
+}
+
+sql() { compose exec -T db psql -U nekopass -d nekopass -XAtq -v ON_ERROR_STOP=1 -c "$1"; }
+
+wait_online() {
+    local id=$1 i seen
+    for i in $(seq 1 60); do
+        seen=$(sql "SELECT last_seen > now() - interval '40 seconds' FROM nodes WHERE id=$id")
+        if [ "$seen" = "t" ]; then return 0; fi
+        sleep 2
+    done
+    printf '[test] node %s never became online\n' "$id" >&2
+    return 1
+}
+
+printf '[test] first boot, health and admin login on non-default ports\n'
+wait_health "$HTTP_PORT"
+compose ps | grep -q "$HTTP_PORT->8080/tcp"
+compose ps | grep -q "$GRPC_PORT->9443/tcp"
+[ "$(docker inspect --format '{{.State.Health.Status}}' nekopass-control)" = "healthy" ]
+login "$HTTP_PORT"
+[ "$(sql "SELECT config->>'agent_port' FROM site_settings WHERE id=1")" = "$GRPC_PORT" ]
+DIRECT_ID=$(create_node "$DIRECT_TOKEN" direct-node)
+
+printf '[test] native agent connects over published h2c port\n'
+(cd "$ROOT" && go build -o "$TMP/nekopass-agent" ./cmd/nekopass-agent)
+NEKOPASS_SERVER="http://127.0.0.1:$GRPC_PORT" NEKOPASS_NODE_TOKEN="$DIRECT_TOKEN" \
+    "$TMP/nekopass-agent" -state "$TMP/direct-state.db" \
+    > "$TMP/direct-agent.log" 2>&1 &
+AGENT_PIDS="$AGENT_PIDS $!"
+wait_online "$DIRECT_ID"
+
+printf '[test] nginx proxy on the same bridge network (HTTP + gRPC TLS)\n'
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+    -keyout "$CERT_DIR/agent.key" -out "$CERT_DIR/agent.crt" \
+    -subj '/CN=localhost' \
+    -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' \
+    -addext 'basicConstraints=critical,CA:TRUE' \
+    -addext 'keyUsage=critical,keyCertSign,digitalSignature,keyEncipherment' \
+    -addext 'extendedKeyUsage=serverAuth' >/dev/null 2>&1
+chmod 644 "$CERT_DIR/agent.crt"
+chmod 640 "$CERT_DIR/agent.key"
+CREATED_CERTS=1
+cat >> "$ENV_FILE" <<EOF
+TRUSTED_PROXIES=172.28.0.10/32
+EOF
+compose --profile proxy up -d
+wait_health "$HTTP_PORT"
+wait_health "$PROXY_HTTP_PORT"
+login "$PROXY_HTTP_PORT"
+PROXY_ID=$(create_node "$PROXY_TOKEN" proxy-node)
+SSL_CERT_FILE="$CERT_DIR/agent.crt" \
+    NEKOPASS_SERVER="https://localhost:$PROXY_GRPC_PORT" NEKOPASS_NODE_TOKEN="$PROXY_TOKEN" \
+    "$TMP/nekopass-agent" -state "$TMP/proxy-state.db" \
+    > "$TMP/proxy-agent.log" 2>&1 &
+AGENT_PIDS="$AGENT_PIDS $!"
+wait_online "$PROXY_ID"
+
+printf '[test] force-recreate control, data must survive\n'
+compose up -d --force-recreate --no-deps control
+wait_health "$HTTP_PORT"
+login "$HTTP_PORT"
+[ "$(sql 'SELECT count(*) FROM nodes')" = "2" ]
+[ "$(sql "SELECT config->>'site_name' FROM site_settings WHERE id=1")" = "IntegrationTest" ]
+
+printf '[test] down/up (volumes retained), data must survive\n'
+compose down
+compose up -d
+wait_health "$HTTP_PORT"
+login "$HTTP_PORT"
+[ "$(sql 'SELECT count(*) FROM nodes')" = "2" ]
+[ "$(sql 'SELECT count(*) FROM users WHERE is_admin')" = "1" ]
+[ -n "$(sql 'SELECT max(version) FROM schema_version')" ]
+
+printf '[test] ALL COMPOSE INTEGRATION CHECKS PASSED\n'
